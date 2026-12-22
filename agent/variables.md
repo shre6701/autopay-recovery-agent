@@ -19,6 +19,7 @@ Create each one with the default shown. The defaults only matter for Playground 
 | `latest_retry_date` | about 7 days from today, `YYYY-MM-DD` | Yes |
 | `suggested_retry_date` | empty | Yes |
 | `preferred_language` | `English` | Yes |
+| `today_date` | today's date, `YYYY-MM-DD` | Yes |
 
 `customer_id` and `failure_reason` have "send to LLM" turned off. The agent doesn't need them to talk, and tools still get them.
 

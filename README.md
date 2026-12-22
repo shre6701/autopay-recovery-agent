@@ -2,7 +2,7 @@
 
 Calls customers whose autopay failed (UPI AutoPay, card or e-mandate) and tries to get the payment fixed. Voice runs on Sarvam Voice Agents. Payments go through Razorpay payment links in test mode.
 
-Demo video: [add link]
+Status: working prototype. Tested end to end through Sarvam's in-browser voice and chat test, with real Razorpay test-mode payment links. It has not yet placed a call on a phone line.
 
 All 10 customer records are made up. Live calls only ever go to one number I control (`DEMO_PHONE_NUMBER`).
 
@@ -66,7 +66,7 @@ customers.json -> decision engine -> call / schedule / silent retry / human / sk
 ## What the agent can do
 
 - Check it's speaking to the right person before mentioning any amount.
-- Explain the failure in the customer's language. Sarvam supports 11 Indian languages plus English, and the agent follows if the customer switches.
+- Explain the failure in the customer's language. I tested it in English, Hindi and Marathi.
 - Send a payment link, book a retry date, record how the call ended, or hand over to a person.
 
 ## What it can't do
@@ -130,9 +130,15 @@ Live calls ignore `--now` and use the real clock, so they only go out inside cal
 
 The dashboard shows recovered amount, recovery rate (of the amount we called about), amount promised or booked for retry, connect rate, call cost, and cost per 100 rupees recovered. Cost is call minutes x the per-minute rates in `.env`.
 
-Results from my test calls: [add after live run]
+What I've tested so far, in Sarvam's test agent with the backend running behind ngrok:
 
-These numbers come from test mode and one phone, so they don't say much about real recovery rates. To find out whether the agent beats a merchant's current process (retries plus SMS), I'd split failed payments into two groups and compare recovered amount minus cost.
+- Ananya (CUST-006, amount above the UPI limit): the agent confirmed her name before mentioning money, explained the limit in one sentence, and called `create_payment_link`. The backend created a real Razorpay test-mode link, the dashboard marked it "link sent", and the decision engine moved her to "wait" so she isn't called again.
+- Conversations in English, Hindi and Marathi.
+- All four tools reached the backend with the bearer secret, and invalid input was rejected (a retry date outside the grace period, an unknown outcome).
+
+Testing found three problems, all fixed in the agent setup: Sarvam's default greeting replaced mine, the starting language defaulted to Hindi, and the agent hung up straight after creating a link without letting the customer reply. Step 4 of `agent/instruction.md` now makes it ask whether there's anything else first.
+
+There are no recovery-rate or cost numbers here yet, because nothing has run on a real phone line. Even then, numbers from test mode and one phone wouldn't say much about real recovery rates. To find out whether the agent beats a merchant's current process (retries plus SMS), I'd split failed payments into two groups and compare recovered amount minus cost.
 
 ## Compliance choices
 
