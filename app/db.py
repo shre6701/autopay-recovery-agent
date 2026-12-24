@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +41,23 @@ CREATE TABLE IF NOT EXISTS payment_links (
     mode TEXT NOT NULL,                         -- test | mock
     created_at TEXT NOT NULL,
     paid_at TEXT
+);
+-- One row per failed payment, written BEFORE Razorpay is asked for a link.
+-- Whoever inserts it creates the link; everyone else waits for that link.
+CREATE TABLE IF NOT EXISTS link_requests (
+    reference_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    state TEXT NOT NULL,                        -- creating | unclear | done
+    started_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhook_events (
+    event_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unmatched_payments (
+    link_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outcomes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,13 +105,20 @@ class Store:
 
     @contextmanager
     def conn(self) -> Iterator[sqlite3.Connection]:
-        c = sqlite3.connect(self.settings.db_path)
+        c = sqlite3.connect(self.settings.db_path, timeout=15)
         c.row_factory = sqlite3.Row
         try:
             yield c
             c.commit()
         finally:
-            c.close()
+            c.close()  # closing without a commit rolls back
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        """Takes the write lock first, so what is read here can't change before the write."""
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            yield c
 
     def load_seed(self, reset: bool = False) -> dict[str, Any]:
         """Load the fictional customers. Relative dates are resolved against today so the demo works any day."""
@@ -101,7 +126,8 @@ class Store:
         today = datetime.now(ZoneInfo(self.settings.timezone)).date()
         with self.conn() as c:
             if reset:
-                for t in ("customers", "call_attempts", "payment_links", "outcomes", "retries", "escalations", "tool_log"):
+                for t in ("customers", "call_attempts", "payment_links", "outcomes", "retries", "escalations", "tool_log",
+                          "link_requests", "webhook_events", "unmatched_payments"):
                     c.execute(f"DELETE FROM {t}")
             for raw in seed["customers"]:
                 cust = dict(raw)
@@ -132,9 +158,14 @@ class Store:
             c.execute("UPDATE customers SET data = ? WHERE customer_id = ?",
                       (json.dumps(customer.to_dict()), customer.customer_id))
 
-    def set_status(self, customer_id: str, status: str) -> None:
+    def set_status(self, customer_id: str, status: str) -> bool:
+        """Closes an open customer. The first closing status wins, so a later event can't erase it."""
         with self.conn() as c:
-            c.execute("UPDATE customers SET status = ? WHERE customer_id = ?", (status, customer_id))
+            return c.execute("UPDATE customers SET status = ? WHERE customer_id = ? AND status = 'open'",
+                             (status, customer_id)).rowcount == 1
+
+    def status(self, customer_id: str) -> str:
+        return self.statuses().get(customer_id, "open")
 
     def statuses(self) -> dict[str, str]:
         with self.conn() as c:
@@ -162,22 +193,82 @@ class Store:
             row = c.execute("SELECT * FROM payment_links WHERE reference_id = ?", (reference_id,)).fetchone()
         return dict(row) if row else None
 
-    def save_link(self, link: dict[str, Any], customer_id: str, mode: str) -> None:
-        with self.conn() as c:
-            c.execute(
-                "INSERT OR IGNORE INTO payment_links(link_id, customer_id, reference_id, short_url, amount_inr, status, mode, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                (link["id"], customer_id, link["reference_id"], link["short_url"], link["amount"] // 100,
-                 link.get("status", "created"), mode, now_iso()))
+    def claim_link_request(self, reference_id: str, customer_id: str, stale_after_s: float) -> str:
+        """'mine': create the link. 'check': an earlier try ended unclear, ask Razorpay first. 'wait': someone else is on it."""
+        now = time.time()
+        with self.write() as c:
+            row = c.execute("SELECT state, started_at FROM link_requests WHERE reference_id = ?", (reference_id,)).fetchone()
+            if row is None:
+                c.execute("INSERT INTO link_requests VALUES (?,?,'creating',?)", (reference_id, customer_id, now))
+                return "mine"
+            crashed = row["state"] == "creating" and now - row["started_at"] > stale_after_s
+            if row["state"] == "unclear" or crashed:
+                c.execute("UPDATE link_requests SET state = 'creating', started_at = ? WHERE reference_id = ?", (now, reference_id))
+                return "check"
+            return "wait"
 
-    def mark_link_paid(self, link_id: str) -> str | None:
+    def link_request_unclear(self, reference_id: str) -> None:
         with self.conn() as c:
-            row = c.execute("SELECT customer_id, status FROM payment_links WHERE link_id = ?", (link_id,)).fetchone()
-            if not row:
-                return None
-            if row["status"] != "paid":
-                c.execute("UPDATE payment_links SET status = 'paid', paid_at = ? WHERE link_id = ?", (now_iso(), link_id))
-            return row["customer_id"]
+            c.execute("UPDATE link_requests SET state = 'unclear' WHERE reference_id = ? AND state = 'creating'", (reference_id,))
+
+    def drop_link_request(self, reference_id: str) -> None:
+        with self.conn() as c:
+            c.execute("DELETE FROM link_requests WHERE reference_id = ? AND state = 'creating'", (reference_id,))
+
+    def open_link_requests(self) -> list[dict[str, Any]]:
+        with self.conn() as c:
+            return [dict(r) for r in c.execute("SELECT * FROM link_requests WHERE state != 'done'")]
+
+    @staticmethod
+    def _save_link(c: sqlite3.Connection, link: dict[str, Any], customer_id: str, mode: str) -> bool:
+        saved = c.execute(
+            "INSERT OR IGNORE INTO payment_links(link_id, customer_id, reference_id, short_url, amount_inr, status, mode, created_at)"
+            " VALUES (?,?,?,?,?,'created',?,?)",
+            (link["id"], customer_id, link["reference_id"], link.get("short_url") or "", link["amount"] // 100, mode, now_iso())
+        ).rowcount == 1
+        c.execute("UPDATE link_requests SET state = 'done' WHERE reference_id = ?", (link["reference_id"],))
+        if saved:
+            c.execute("INSERT INTO outcomes(customer_id, outcome, source, created_at) VALUES (?,'link_sent','tool',?)",
+                      (customer_id, now_iso()))
+        return saved
+
+    def save_link(self, link: dict[str, Any], customer_id: str, mode: str) -> bool:
+        """Link, request state and outcome are saved together or not at all."""
+        with self.write() as c:
+            return self._save_link(c, link, customer_id, mode)
+
+    def record_payment(self, entity: dict[str, Any], mode: str, event_id: str | None = None) -> str:
+        """Applies one 'link paid' message, in one transaction. Returns what happened."""
+        with self.write() as c:
+            if event_id and c.execute("INSERT OR IGNORE INTO webhook_events VALUES (?,?)", (event_id, now_iso())).rowcount == 0:
+                return "duplicate"
+            link_id, ref = entity["id"], entity.get("reference_id")
+            row = c.execute("SELECT * FROM payment_links WHERE link_id = ?", (link_id,)).fetchone()
+            if row is None and ref:
+                # We asked for this link but never heard back. The payment proves it exists.
+                req = c.execute("SELECT customer_id FROM link_requests WHERE reference_id = ? AND state != 'done'", (ref,)).fetchone()
+                if req and entity.get("amount"):
+                    self._save_link(c, entity, req["customer_id"], mode)
+                    row = c.execute("SELECT * FROM payment_links WHERE link_id = ?", (link_id,)).fetchone()
+            if row is None:
+                c.execute("INSERT OR IGNORE INTO unmatched_payments VALUES (?,?,?)", (link_id, json.dumps(entity), now_iso()))
+                return "unmatched"
+            if row["status"] == "paid":
+                return "duplicate"
+            cid = row["customer_id"]
+            c.execute("UPDATE payment_links SET status = 'paid', paid_at = ? WHERE link_id = ?", (now_iso(), link_id))
+            c.execute("INSERT INTO outcomes(customer_id, outcome, source, created_at) VALUES (?,'paid_via_link','razorpay',?)", (cid, now_iso()))
+            was = c.execute("SELECT status FROM customers WHERE customer_id = ?", (cid,)).fetchone()["status"]
+            if was == "open":
+                c.execute("UPDATE customers SET status = 'recovered' WHERE customer_id = ?", (cid,))
+            else:
+                c.execute("INSERT INTO escalations(customer_id, reason, created_at) VALUES (?,?,?)",
+                          (cid, f"Customer paid after being marked '{was}'. Check whether to refund.", now_iso()))
+            return "paid"
+
+    def unmatched_payments(self) -> list[dict[str, Any]]:
+        with self.conn() as c:
+            return [dict(r) for r in c.execute("SELECT link_id, created_at FROM unmatched_payments ORDER BY created_at DESC")]
 
     def links(self) -> list[dict[str, Any]]:
         with self.conn() as c:
@@ -192,9 +283,15 @@ class Store:
         with self.conn() as c:
             return [dict(r) for r in c.execute("SELECT * FROM outcomes ORDER BY id DESC")]
 
-    def add_retry(self, customer_id: str, retry_date: str) -> None:
-        with self.conn() as c:
+    def add_retry(self, customer_id: str, retry_date: str) -> bool:
+        """False if this date is already booked."""
+        with self.write() as c:
+            if c.execute("SELECT 1 FROM retries WHERE customer_id = ? AND retry_date = ?", (customer_id, retry_date)).fetchone():
+                return False
             c.execute("INSERT INTO retries(customer_id, retry_date, created_at) VALUES (?,?,?)", (customer_id, retry_date, now_iso()))
+            c.execute("INSERT INTO outcomes(customer_id, outcome, promise_date, source, created_at) VALUES (?,'retry_scheduled',?,'tool',?)",
+                      (customer_id, retry_date, now_iso()))
+            return True
 
     def retries(self) -> list[dict[str, Any]]:
         with self.conn() as c:

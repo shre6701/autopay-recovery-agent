@@ -73,9 +73,9 @@ customers.json -> decision engine -> call / schedule / silent retry / human / sk
 
 These are checked in the backend, so a bad prompt or a confused agent can't get around them:
 
-- Send a link to someone on DND.
-- Create a second payment link for the same failed payment. A repeat request returns the first one.
-- Book a retry outside tomorrow to the end of the grace period.
+- Send a link to, or book a retry for, someone who has paid, cancelled, disputed the charge, not given consent, or is on DND.
+- Create a second payment link for the same failed payment, even if 50 requests arrive at once. Everyone gets the first one.
+- Book a retry outside tomorrow to the end of the grace period, or book the same date twice.
 - Mark a payment as paid. Only Razorpay can do that, via webhook or status check.
 
 These rely on the prompt, so they're covered by the Sarvam test cases in `agent/test_cases.md` instead:
@@ -83,6 +83,23 @@ These rely on the prompt, so they're covered by the Sarvam test cases in `agent/
 - Take card numbers, PINs or OTPs over the phone.
 - Offer discounts or deadlines it wasn't given.
 - Argue with someone who wants to cancel.
+
+## When things go wrong with payments
+
+The first version was fine as long as requests came one at a time and Razorpay always answered. It wasn't otherwise. What I found, and what happens now:
+
+| Problem | Before | Now |
+|---|---|---|
+| Razorpay creates the link but the reply times out | The app returned an error and saved nothing. If the customer then paid, they still showed as unpaid | The request is written down first. After a timeout the app looks the link up by `reference_id`. If that fails too, the next request, `POST /api/refresh-payments` or the payment message itself recovers it |
+| Several requests at once | In mock mode, 5 requests could create 5 links and save 1. With real keys Razorpay's docs say it refuses repeats, so the other callers would have been told it failed | One request creates the link, the rest wait for it |
+| Razorpay sends the same payment message again | Recorded again each time (the money total was right) | Counted once, by event ID and by link |
+| A paid customer later cancels or disputes | Status changed from "recovered" to "cancelled" or "handed off" | Status stays, and a person is told |
+| Someone pays after cancelling or disputing | Marked as recovered | Status stays, and a person is told to check for a refund |
+| A payment arrives for a link the app doesn't know | Ignored | Listed under `unmatched_payments` in `/api/state` |
+
+The code is in `app/links.py` and `Store.record_payment` in `app/db.py`. `tests/test_payment_safety.py` covers each row using a small stand-in for Razorpay. I haven't tested simultaneous requests or timeouts against Razorpay itself.
+
+Still open: the paid amount isn't compared with the amount due, and expired links aren't replaced.
 
 ## Running it locally (no keys needed)
 

@@ -21,9 +21,9 @@ from .campaign import current_plan, parse_now
 from .config import Settings, get_settings
 from .db import Store
 from .decision import grace_end
+from .links import blocked_reason, get_or_create_link, recover_lost_links
 from .models import Outcome
-from .razorpay_client import (RazorpayError, create_payment_link, fetch_payment_link,
-                              reference_id_for, verify_webhook_signature)
+from .razorpay_client import RazorpayError, fetch_payment_link, verify_webhook_signature
 
 STATIC = Path(__file__).parent / "static"
 
@@ -91,26 +91,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         c, err = load_open(body.customer_id, "create_payment_link", req)
         if err:
             return err
-        if c.dnd:
-            return reply("create_payment_link", c.customer_id, req,
-                         {"ok": False, "message": "This customer asked not to be contacted. Do not send anything. End the call politely."})
-        existing = store.link_by_reference(reference_id_for(c))
-        if existing:
-            return reply("create_payment_link", c.customer_id, req, {
-                "ok": True, "link_id": existing["link_id"], "amount_inr": existing["amount_inr"], "reused": True,
-                "message": f"A payment link for {existing['amount_inr']} rupees already exists for this payment. "
-                           f"{link_delivery()}. It is valid for 3 days."})
+        blocked = blocked_reason(c, store.status(c.customer_id))
+        if blocked:
+            return reply("create_payment_link", c.customer_id, req, {"ok": False, "message": blocked})
         try:
-            link, mode = create_payment_link(c, store.merchant()["name"], s)
+            link, created = get_or_create_link(store, c, store.merchant()["name"], s)
         except RazorpayError as e:
             return reply("create_payment_link", c.customer_id, {**req, "error": str(e)},
                          {"ok": False, "message": "The payment link could not be created right now. Apologise and offer to "
                                                   "schedule a retry instead, or say the team will send it shortly."})
-        store.save_link(link, c.customer_id, mode)
-        store.add_outcome(c.customer_id, Outcome.LINK_SENT.value, "tool")
+        if not created:
+            return reply("create_payment_link", c.customer_id, req, {
+                "ok": True, "link_id": link["link_id"], "amount_inr": link["amount_inr"], "mode": link["mode"], "reused": True,
+                "message": f"A payment link for {link['amount_inr']} rupees already exists for this payment. "
+                           f"{link_delivery()}. It is valid for 3 days."})
         return reply("create_payment_link", c.customer_id, req, {
-            "ok": True, "link_id": link["id"], "amount_inr": c.amount_due_inr, "mode": mode, "reused": False,
-            "message": f"Payment link for {c.amount_due_inr} rupees created. {link_delivery()}. "
+            "ok": True, "link_id": link["link_id"], "amount_inr": link["amount_inr"], "mode": link["mode"], "reused": False,
+            "message": f"Payment link for {link['amount_inr']} rupees created. {link_delivery()}. "
                        "It is valid for 3 days and works with UPI, card or netbanking."})
 
     @app.post("/tools/schedule_retry", dependencies=[Depends(require_tool_secret)])
@@ -119,6 +116,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         c, err = load_open(body.customer_id, "schedule_retry", req)
         if err:
             return err
+        blocked = blocked_reason(c, store.status(c.customer_id))
+        if blocked:
+            return reply("schedule_retry", c.customer_id, req, {"ok": False, "message": blocked})
         earliest, latest = today_local() + timedelta(days=1), grace_end(c, s)
         try:
             d = date.fromisoformat(body.retry_date.strip()[:10])
@@ -131,7 +131,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "message": f"We can only retry between {earliest:%d %B} and {latest:%d %B}. Offer a date in that range, "
                            "or offer the payment link to pay now."})
         store.add_retry(c.customer_id, d.isoformat())
-        store.add_outcome(c.customer_id, Outcome.RETRY_SCHEDULED.value, "tool", promise_date=d.isoformat())
         return reply("schedule_retry", c.customer_id, req, {
             "ok": True, "retry_date": d.isoformat(),
             "message": f"Retry scheduled for {d:%A, %d %B}. Ask the customer to keep {c.amount_due_inr} rupees in the account that morning."})
@@ -206,38 +205,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/webhooks/razorpay")
-    async def razorpay_webhook(request: Request, x_razorpay_signature: str | None = Header(default=None)) -> dict[str, Any]:
+    async def razorpay_webhook(request: Request, x_razorpay_signature: str | None = Header(default=None),
+                               x_razorpay_event_id: str | None = Header(default=None)) -> dict[str, Any]:
         raw = await request.body()
         if not verify_webhook_signature(raw, x_razorpay_signature or "", s.razorpay_webhook_secret):
             raise HTTPException(status_code=400, detail="bad signature")
         event = json.loads(raw)
         if event.get("event") == "payment_link.paid":
-            link_id = event["payload"]["payment_link"]["entity"]["id"]
-            _mark_recovered(link_id)
+            result = store.record_payment(event["payload"]["payment_link"]["entity"], s.razorpay_mode, x_razorpay_event_id)
+            return {"ok": True, "result": result}
         return {"ok": True}
-
-    def _mark_recovered(link_id: str) -> str | None:
-        customer_id = store.mark_link_paid(link_id)
-        if customer_id:
-            store.set_status(customer_id, "recovered")
-            store.add_outcome(customer_id, Outcome.PAID_VIA_LINK.value, "razorpay")
-        return customer_id
 
     @app.post("/api/refresh-payments")
     def refresh_payments() -> dict[str, Any]:
         """Polls Razorpay for link status, for when its webhook can't reach this machine."""
         if s.razorpay_mode != "test":
             return {"ok": False, "message": "Only available with Razorpay test keys."}
+        recovered_links = recover_lost_links(store, s)
         updated = []
         for link in store.links():
             if link["status"] != "paid" and link["mode"] == "test":
                 try:
                     if fetch_payment_link(link["link_id"], s).get("status") == "paid":
-                        _mark_recovered(link["link_id"])
+                        store.record_payment({"id": link["link_id"]}, s.razorpay_mode)
                         updated.append(link["link_id"])
                 except RazorpayError:
                     continue
-        return {"ok": True, "paid": updated}
+        return {"ok": True, "paid": updated, "recovered_links": recovered_links}
 
     @app.get("/mock/pay/{link_id}", response_class=HTMLResponse)
     def mock_pay_page(link_id: str) -> str:
@@ -256,7 +250,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         link = next((l for l in store.links() if l["link_id"] == link_id), None)
         if not link or link["mode"] != "mock":
             raise HTTPException(status_code=404)
-        _mark_recovered(link_id)
+        store.record_payment({"id": link_id}, "mock")
         return mock_pay_page(link_id)
 
     @app.get("/health")
@@ -304,7 +298,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         return {
             "now": n.isoformat(), "merchant": store.merchant(), "metrics": metrics, "customers": rows,
-            "retries": store.retries(), "escalations": store.escalations(), "tool_log": store.tool_log(25),
+            "retries": store.retries(), "escalations": store.escalations(),
+            "unmatched_payments": store.unmatched_payments(), "tool_log": store.tool_log(25),
             "config": {"razorpay_mode": s.razorpay_mode, "sarvam_ready": s.sarvam_ready,
                        "demo_phone_set": bool(s.demo_phone_number),
                        "call_window": f"{s.call_window_start}-{s.call_window_end} {s.timezone}"},

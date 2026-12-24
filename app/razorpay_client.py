@@ -20,7 +20,41 @@ API = "https://api.razorpay.com/v1"
 
 
 class RazorpayError(Exception):
-    pass
+    """Razorpay said no. Nothing was created."""
+
+
+class RazorpayUnclear(RazorpayError):
+    """No usable answer (timeout, dropped connection, 5xx). The link may or may not exist."""
+
+
+class DuplicateReference(RazorpayError):
+    """Razorpay already has a link with this reference_id."""
+
+
+def new_client() -> httpx.Client:
+    return httpx.Client(timeout=8.0)
+
+
+def _call(method: str, path: str, s: Settings, client: httpx.Client | None = None, **kwargs: Any) -> dict[str, Any]:
+    own_client = client is None
+    client = client or new_client()
+    try:
+        r = client.request(method, f"{API}{path}", auth=(s.razorpay_key_id, s.razorpay_key_secret), **kwargs)
+        if r.status_code >= 500:
+            raise RazorpayUnclear(f"Razorpay error {r.status_code}")
+        body = r.json()
+    except (httpx.HTTPError, ValueError) as e:
+        raise RazorpayUnclear(f"No usable answer from Razorpay: {type(e).__name__}") from e
+    finally:
+        if own_client:
+            client.close()
+    if r.status_code >= 400:
+        desc = str((body.get("error") or {}).get("description", body))
+        low = desc.lower()
+        # Their docs show two wordings: "...with reference ID already attempted" and "...reference_id: X already exists".
+        duplicate = "already" in low and ("reference id" in low or "reference_id" in low)
+        raise (DuplicateReference if duplicate else RazorpayError)(f"Razorpay error {r.status_code}: {desc}")
+    return body
 
 
 def reference_id_for(customer: Customer) -> str:
@@ -67,28 +101,17 @@ def create_payment_link(customer: Customer, merchant_name: str, s: Settings, cli
             "status": "created",
         }, mode)
 
-    own_client = client is None
-    client = client or httpx.Client(timeout=8.0)
-    try:
-        r = client.post(f"{API}/payment_links", json=payload, auth=(s.razorpay_key_id, s.razorpay_key_secret))
-    finally:
-        if own_client:
-            client.close()
-    if r.status_code >= 400:
-        try:
-            desc = r.json().get("error", {}).get("description", r.text)
-        except ValueError:
-            desc = r.text
-        raise RazorpayError(f"Razorpay error {r.status_code}: {desc}")
-    return r.json(), mode
+    return _call("POST", "/payment_links", s, client, json=payload), mode
+
+
+def find_link_by_reference(reference_id: str, s: Settings) -> dict[str, Any] | None:
+    """Ask Razorpay whether it already has a link for this failed payment."""
+    body = _call("GET", "/payment_links", s, params={"reference_id": reference_id})
+    return next((l for l in body.get("payment_links") or [] if l.get("reference_id") == reference_id), None)
 
 
 def fetch_payment_link(link_id: str, s: Settings) -> dict[str, Any]:
-    with httpx.Client(timeout=8.0) as client:
-        r = client.get(f"{API}/payment_links/{link_id}", auth=(s.razorpay_key_id, s.razorpay_key_secret))
-    if r.status_code >= 400:
-        raise RazorpayError(f"Razorpay error {r.status_code}: {r.text}")
-    return r.json()
+    return _call("GET", f"/payment_links/{link_id}", s)
 
 
 def verify_webhook_signature(raw_body: bytes, signature: str, secret: str) -> bool:
