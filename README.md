@@ -1,10 +1,30 @@
+<div align="center">
+
 # Autopay recovery voice agent
+
+**Calls people whose autopay failed, and knows when not to.**
+
+![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![46 tests passing](https://img.shields.io/badge/tests-46_passing-1f883d?logo=pytest&logoColor=white)
+![Status: working prototype](https://img.shields.io/badge/status-working_prototype-8a6d3b)
+
+[Approach](#approach) · [What it can't do](#what-it-cant-do) · [Run it](#running-it-locally-no-keys-needed) · [Limits](#limitations-and-what-id-change-for-production)
+
+![Dashboard with each customer, what the engine decided and what happened on the call](docs/screenshot.png)
+
+<sub>The dashboard after `simulate_call.py`. The customers, calls and payments are made up.</sub>
+
+</div>
 
 Calls customers whose autopay failed (UPI AutoPay, card or e-mandate) and tries to get the payment fixed. Voice runs on Sarvam Voice Agents. Payments go through Razorpay payment links in test mode.
 
-Status: working prototype. Tested end to end through Sarvam's in-browser voice and chat test, with real Razorpay test-mode payment links. It has not yet placed a call on a phone line.
-
-All 10 customer records are made up. Live calls only ever go to one number I control (`DEMO_PHONE_NUMBER`).
+| | |
+|---|---|
+| **State** | Working prototype. Tested end to end through Sarvam's in-browser voice and chat test, with real Razorpay test-mode payment links. It has not yet placed a call on a phone line |
+| **Customers** | 10, all made up. Live calls only ever go to one number I control (`DEMO_PHONE_NUMBER`) |
+| **Who decides on a call** | Plain Python: consent, do-not-call, calling hours and attempt limits |
+| **Languages tried** | English, Hindi and Marathi |
 
 ## Approach
 
